@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/net/proxy"
+	"google.golang.org/protobuf/proto"
 )
 
 // db field declaration as *sqlx.DB
@@ -439,6 +440,26 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 
 	store.DeviceProps.PlatformType = getPlatformTypeEnum(*platformType)
 	store.DeviceProps.Os = osName
+
+	// [PATCH DAMA] Full history sync no pareamento, opt-in via env. O default do
+	// whatsmeow é "recente" (raso); com RequireFullSync=true o aparelho transfere
+	// histórico profundo no scan do QR. Só vale para pareamentos NOVOS (a prop é
+	// embutida no companion registration). Off por padrão = comportamento upstream.
+	if os.Getenv("WUZAPI_REQUIRE_FULL_SYNC") == "true" {
+		fullSyncDays := uint32(3650)
+		if v := os.Getenv("WUZAPI_FULL_SYNC_DAYS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				fullSyncDays = uint32(n)
+			}
+		}
+		store.DeviceProps.RequireFullSync = proto.Bool(true)
+		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
+			FullSyncDaysLimit:   proto.Uint32(fullSyncDays),
+			FullSyncSizeMbLimit: proto.Uint32(102400),
+			StorageQuotaMb:      proto.Uint32(102400),
+		}
+		log.Info().Uint32("fullSyncDays", fullSyncDays).Msg("[DAMA] RequireFullSync habilitado")
+	}
 
 	mycli := MyClient{
 		WAClient:       client,
