@@ -1,0 +1,37 @@
+name: build-image
+
+# Builda a imagem patchada (full history sync) e publica no GHCR.
+# Multi-arch: amd64 (prod) + arm64 (dev local) → mesma tag, paridade real.
+on:
+  push:
+    branches: [dama-fullsync]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login no GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/edsontrick/wuzapi:dama-fullsync
