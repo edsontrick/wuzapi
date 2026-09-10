@@ -6,12 +6,73 @@ package bridge
 
 import (
 	"log/slog"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	"wuzapi/voip/media"
 
 	"github.com/pion/webrtc/v4"
 )
+
+// Atrás do Docker/Traefik a peer connection anunciava só o IP interno do
+// container e portas UDP efêmeras: o navegador da clínica nunca alcançava o
+// wuzapi e o ICE ficava em "checking" para sempre — chamada ativa com o
+// WhatsApp e sem áudio (medido em produção em 10/09/2026). Mesma solução do
+// RTP do Asterisk: IP público anunciado + porta fixa publicada no host, uma só
+// para todas as chamadas (ICE mux), em UDP e TCP (rede restritiva).
+//
+//	WUZAPI_WEBRTC_PUBLIC_IP  IP(s) público(s) anunciado(s), separados por vírgula (vazio = só interno)
+//	WUZAPI_WEBRTC_PORT       porta fixa UDP+TCP para o ICE (vazio = efêmera, comportamento antigo)
+var (
+	apiOnce sync.Once
+	api     *webrtc.API
+)
+
+func webrtcAPI(log *slog.Logger) *webrtc.API {
+	apiOnce.Do(func() {
+		se := webrtc.SettingEngine{}
+		if ips := strings.TrimSpace(os.Getenv("WUZAPI_WEBRTC_PUBLIC_IP")); ips != "" {
+			list := []string{}
+			for _, ip := range strings.Split(ips, ",") {
+				if ip = strings.TrimSpace(ip); ip != "" {
+					list = append(list, ip)
+				}
+			}
+			se.SetNAT1To1IPs(list, webrtc.ICECandidateTypeHost)
+			log.Info("webrtc: anunciando IP público", "ips", list)
+		}
+		if p := strings.TrimSpace(os.Getenv("WUZAPI_WEBRTC_PORT")); p != "" {
+			port, err := strconv.Atoi(p)
+			if err != nil {
+				log.Error("webrtc: WUZAPI_WEBRTC_PORT inválida", "valor", p)
+			} else {
+				types := []webrtc.NetworkType{}
+				if udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port}); err != nil {
+					log.Error("webrtc: falha ao abrir UDP", "port", port, "err", err)
+				} else {
+					se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, udp))
+					types = append(types, webrtc.NetworkTypeUDP4)
+				}
+				if tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: port}); err != nil {
+					log.Error("webrtc: falha ao abrir TCP", "port", port, "err", err)
+				} else {
+					se.SetICETCPMux(webrtc.NewICETCPMux(nil, tcp, 8))
+					types = append(types, webrtc.NetworkTypeTCP4)
+				}
+				if len(types) > 0 {
+					se.SetNetworkTypes(types)
+					log.Info("webrtc: porta fixa para o ICE", "port", port, "types", len(types))
+				}
+			}
+		}
+		api = webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	})
+	return api
+}
 
 // PCMChannelLabel é o data channel que o navegador abre para carregar PCM
 // Int16 LE mono 16 kHz nos dois sentidos. O navegador precisa criá-lo com este label.
@@ -37,7 +98,7 @@ func New(offerSDP string, log *slog.Logger) (*Bridge, string, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	pc, err := webrtcAPI(log).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return nil, "", err
 	}
