@@ -1235,6 +1235,9 @@ func (s *server) SendImage() http.HandlerFunc {
 		MimeType      string
 		ContextInfo   waE2E.ContextInfo
 		QuotedMessage *waE2E.Message `json:"QuotedMessage,omitempty"`
+		// ViewOnce: envia como "visualizar uma vez" (ImageMessage.ViewOnce +
+		// embrulho ViewOnceMessageV2, igual ao app oficial). Off por padrão.
+		ViewOnce bool `json:"ViewOnce,omitempty"`
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1384,6 +1387,11 @@ func (s *server) SendImage() http.HandlerFunc {
 				msg.ImageMessage.ContextInfo = &waE2E.ContextInfo{}
 			}
 			msg.ImageMessage.ContextInfo.IsForwarded = proto.Bool(true)
+		}
+
+		if t.ViewOnce {
+			msg.ImageMessage.ViewOnce = proto.Bool(true)
+			msg = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
 		}
 
 		resp, err = clientManager.GetWhatsmeowClient(txtid).SendMessage(context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid})
@@ -1593,6 +1601,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 		MimeType      string
 		ContextInfo   waE2E.ContextInfo
 		QuotedMessage *waE2E.Message `json:"QuotedMessage,omitempty"`
+		ViewOnce      bool           `json:"ViewOnce,omitempty"`
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1726,6 +1735,11 @@ func (s *server) SendVideo() http.HandlerFunc {
 				msg.VideoMessage.ContextInfo = &waE2E.ContextInfo{}
 			}
 			msg.VideoMessage.ContextInfo.IsForwarded = proto.Bool(true)
+		}
+
+		if t.ViewOnce {
+			msg.VideoMessage.ViewOnce = proto.Bool(true)
+			msg = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
 		}
 
 		resp, err = clientManager.GetWhatsmeowClient(txtid).SendMessage(context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid})
