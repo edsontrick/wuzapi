@@ -1,10 +1,12 @@
 name: build-image
 
-# Builda a imagem patchada (full history sync) e publica no GHCR.
+# Builda a imagem patchada e publica no GHCR com a tag = nome da branch:
+#   dama-fullsync → ghcr.io/edsontrick/wuzapi:dama-fullsync (full history sync)
+#   dama-calls    → ghcr.io/edsontrick/wuzapi:dama-calls    (+ chamadas de voz)
 # Multi-arch: amd64 (prod) + arm64 (dev local) → mesma tag, paridade real.
 on:
   push:
-    branches: [dama-fullsync]
+    branches: [dama-fullsync, dama-calls]
   workflow_dispatch:
 
 permissions:
@@ -34,4 +36,4 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/edsontrick/wuzapi:dama-fullsync
+          tags: ghcr.io/edsontrick/wuzapi:${{ github.ref_name }}
