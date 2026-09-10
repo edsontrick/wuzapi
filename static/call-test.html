@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wuzapi — teste de chamada de voz</title>
+<style>
+  body{font:14px/1.4 system-ui,sans-serif;margin:0;background:#f4f4f5;color:#18181b}
+  main{max-width:560px;margin:24px auto;padding:20px;background:#fff;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+  h1{font-size:18px;margin:0 0 12px}
+  label{display:block;font-size:12px;color:#52525b;margin-top:10px}
+  input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #d4d4d8;border-radius:8px;font-size:14px}
+  .row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+  button{padding:9px 14px;border:0;border-radius:8px;font-size:14px;cursor:pointer;color:#fff;background:#2563eb}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  #btnAccept{background:#16a34a} #btnHangup,#btnReject{background:#dc2626}
+  #status{margin-top:14px;padding:10px;border-radius:8px;background:#f4f4f5;font-weight:600}
+  .meter{height:6px;background:#e4e4e7;border-radius:3px;margin-top:6px;overflow:hidden}
+  .meter i{display:block;height:100%;width:0;background:#16a34a;transition:width .1s}
+  #log{margin-top:14px;max-height:260px;overflow:auto;background:#0f172a;color:#e2e8f0;font:12px/1.5 ui-monospace,monospace;padding:10px;border-radius:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<main>
+  <h1>Teste de chamada de voz (wuzapi)</h1>
+  <label>Token do usuário (wuzapi)</label>
+  <input id="token" placeholder="token" autocomplete="off">
+  <label>Telefone (só dígitos, com DDI, ex.: 5511999999999)</label>
+  <input id="phone" placeholder="5511999999999" inputmode="numeric">
+  <div class="row">
+    <button id="btnConnect">Conectar eventos</button>
+    <button id="btnCall" disabled>Ligar</button>
+    <button id="btnAccept" disabled>Atender</button>
+    <button id="btnReject" disabled>Recusar</button>
+    <button id="btnHangup" disabled>Desligar</button>
+  </div>
+  <div id="status">desconectado</div>
+  <div>mic <div class="meter"><i id="micMeter"></i></div></div>
+  <div>remoto <div class="meter"><i id="peerMeter"></i></div></div>
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <div id="log"></div>
+</main>
+
+<script>
+// Pipeline de áudio portado de client/src/lib/webrtc.ts + public/worklets/* do
+// WaCalls: getUserMedia → AudioWorklet (captura) → PCM float32 16 kHz → Int16 LE
+// pelo data channel "pcm"; recepção Int16 LE → float32 → AudioWorklet (playback)
+// com ring buffer → <audio>. Os worklets estão inline via Blob URL (sem build).
+const SAMPLE_RATE = 16000;
+const PCM_CHANNEL_LABEL = 'pcm';
+
+const CAPTURE_WORKLET = `
+class CaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (channel && channel.length) this.port.postMessage(channel.slice(0));
+    return true;
+  }
+}
+registerProcessor('capture-processor', CaptureProcessor);`;
+
+const PLAYBACK_WORKLET = `
+const RING_SIZE = 16000 * 2;
+class PlaybackProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ring = new Float32Array(RING_SIZE); this.read = 0; this.write = 0; this.available = 0;
+    this.port.onmessage = (e) => {
+      const data = e.data;
+      for (let i = 0; i < data.length; i += 1) {
+        this.ring[this.write] = data[i];
+        this.write = (this.write + 1) % RING_SIZE;
+        if (this.available < RING_SIZE) this.available += 1;
+        else this.read = (this.read + 1) % RING_SIZE;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0][0];
+    if (!out) return true;
+    for (let i = 0; i < out.length; i += 1) {
+      if (this.available > 0) { out[i] = this.ring[this.read]; this.read = (this.read + 1) % RING_SIZE; this.available -= 1; }
+      else out[i] = 0;
+    }
+    return true;
+  }
+}
+registerProcessor('playback-processor', PlaybackProcessor);`;
+
+const blobURL = (src) => URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+
+// pcm.ts
+function float32ToInt16LE(pcm) {
+  const view = new DataView(new ArrayBuffer(pcm.length * 2));
+  for (let i = 0; i < pcm.length; i++) {
+    let s = pcm[i];
+    if (Number.isNaN(s)) s = 0; else if (s > 1) s = 1; else if (s < -1) s = -1;
+    view.setInt16(i * 2, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+  }
+  return view.buffer;
+}
+function int16LEToFloat32(buf) {
+  const view = new DataView(buf); const n = Math.floor(buf.byteLength / 2);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+  return out;
+}
+
+// ---- estado da página ----
+const $ = (id) => document.getElementById(id);
+const els = { token: $('token'), phone: $('phone'), status: $('status'), log: $('log'),
+  btnConnect: $('btnConnect'), btnCall: $('btnCall'), btnAccept: $('btnAccept'),
+  btnReject: $('btnReject'), btnHangup: $('btnHangup'), remoteAudio: $('remoteAudio'),
+  micMeter: $('micMeter'), peerMeter: $('peerMeter') };
+let es = null;           // EventSource
+let current = null;      // { callId, direction, state }
+let conn = null;         // { pc, ctx, micStream, close }
+
+try { els.token.value = localStorage.getItem('wuzapi_call_token') || ''; els.phone.value = localStorage.getItem('wuzapi_call_phone') || ''; } catch {}
+
+function log(msg, obj) {
+  const line = `[${new Date().toLocaleTimeString()}] ${msg}${obj ? ' ' + JSON.stringify(obj) : ''}`;
+  els.log.textContent += line + '\n'; els.log.scrollTop = els.log.scrollHeight; console.log(line);
+}
+function setStatus(t) { els.status.textContent = t; }
+function token() { return els.token.value.trim(); }
+function refreshButtons() {
+  const connected = !!es;
+  const st = current?.state;
+  els.btnCall.disabled = !connected || !!current;
+  els.btnAccept.disabled = !(current && current.direction === 'inbound' && st === 'incoming_ringing');
+  els.btnReject.disabled = els.btnAccept.disabled;
+  els.btnHangup.disabled = !current;
+}
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', token: token() },
+    body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.success === false) throw new Error(j.error || `${r.status} ${path}`);
+  return j.data || {};
+}
+
+// ---- áudio / WebRTC (openCall do WaCalls) ----
+function attachMeter(stream, meterEl, ctx) {
+  const src = ctx.createMediaStreamSource(stream); const an = ctx.createAnalyser(); an.fftSize = 512;
+  src.connect(an); const buf = new Float32Array(an.fftSize);
+  const tick = () => { if (!conn) return; an.getFloatTimeDomainData(buf);
+    let sum = 0; for (const v of buf) sum += v * v; const rms = Math.sqrt(sum / buf.length);
+    meterEl.style.width = Math.min(100, rms * 400) + '%'; requestAnimationFrame(tick); };
+  tick();
+}
+
+async function openCall(callId) {
+  const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  const dc = pc.createDataChannel(PCM_CHANNEL_LABEL, { ordered: true });
+  dc.binaryType = 'arraybuffer';
+
+  const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  await ctx.audioWorklet.addModule(blobURL(CAPTURE_WORKLET));
+  await ctx.audioWorklet.addModule(blobURL(PLAYBACK_WORKLET));
+  await ctx.resume();
+
+  const micSource = ctx.createMediaStreamSource(micStream);
+  const captureNode = new AudioWorkletNode(ctx, 'capture-processor');
+  captureNode.port.onmessage = (e) => { if (dc.readyState === 'open') dc.send(float32ToInt16LE(e.data)); };
+  micSource.connect(captureNode);
+  captureNode.connect(ctx.destination); // mantém o nó vivo (saída é silenciosa: o worklet não escreve em outputs)
+
+  const playbackNode = new AudioWorkletNode(ctx, 'playback-processor');
+  const streamDest = ctx.createMediaStreamDestination();
+  playbackNode.connect(streamDest);
+  dc.onmessage = (e) => playbackNode.port.postMessage(int16LEToFloat32(e.data));
+  dc.onopen = () => log('data channel pcm aberto');
+  dc.onclose = () => log('data channel pcm fechado');
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') resolve();
+    else pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') resolve(); });
+  });
+
+  const { sdp_answer } = await api('POST', `/call/${callId}/webrtc`, { sdp_offer: pc.localDescription.sdp });
+  await pc.setRemoteDescription({ type: 'answer', sdp: sdp_answer });
+
+  els.remoteAudio.srcObject = streamDest.stream;
+  els.remoteAudio.play().catch(() => {});
+  conn = { pc, ctx, micStream, close() {
+    try { micStream.getTracks().forEach((t) => t.stop()); } catch {}
+    try { ctx.close(); } catch {}
+    try { pc.close(); } catch {}
+  } };
+  attachMeter(micStream, els.micMeter, ctx);
+  attachMeter(streamDest.stream, els.peerMeter, ctx);
+  log('bridge WebRTC ligada', { callId });
+}
+
+function closeAudio() {
+  if (conn) { conn.close(); conn = null; }
+  els.micMeter.style.width = '0'; els.peerMeter.style.width = '0';
+}
+
+// ---- eventos SSE ----
+function connectEvents() {
+  if (!token()) { alert('informe o token'); return; }
+  try { localStorage.setItem('wuzapi_call_token', token()); } catch {}
+  if (es) es.close();
+  es = new EventSource(`/call/events?token=${encodeURIComponent(token())}`);
+  es.onopen = () => { setStatus('conectado — aguardando'); log('SSE conectado'); refreshButtons(); };
+  es.onerror = () => { log('SSE erro/reconectando'); };
+  es.addEventListener('call', (e) => {
+    const ev = JSON.parse(e.data); log('evento', ev);
+    switch (ev.type) {
+      case 'CallRinging':
+        if (current) { log('já em chamada, ignorando oferta', ev.callId); return; }
+        current = { callId: ev.callId, direction: 'inbound', state: ev.state };
+        setStatus(`recebendo chamada de ${ev.caller || ev.peer} — Atender / Recusar`);
+        break;
+      case 'CallState':
+        if (current && current.callId === ev.callId) { current.state = ev.state; setStatus(`${ev.direction}: ${ev.state}`); }
+        break;
+      case 'CallActive':
+        if (current && current.callId === ev.callId) { current.state = ev.state; setStatus('chamada ATIVA'); }
+        break;
+      case 'CallEnded':
+        if (current && current.callId === ev.callId) {
+          setStatus(`encerrada (${ev.reason}, ${ev.duration || 0}s)`); current = null; closeAudio();
+        }
+        break;
+    }
+    refreshButtons();
+  });
+  // Ao (re)conectar, sincroniza com o que já está vivo no servidor.
+  api('GET', '/call/active').then((d) => {
+    const c = (d.calls || [])[0];
+    if (c && !current) { current = { callId: c.callId, direction: c.direction, state: c.state }; setStatus(`${c.direction}: ${c.state}`); refreshButtons(); }
+  }).catch((e) => log('erro /call/active: ' + e.message));
+}
+
+// ---- ações ----
+els.btnConnect.onclick = connectEvents;
+
+els.btnCall.onclick = async () => {
+  const phone = els.phone.value.trim();
+  if (!phone) return alert('informe o telefone');
+  try { localStorage.setItem('wuzapi_call_phone', phone); } catch {}
+  try {
+    setStatus('iniciando…');
+    const { callId, peer } = await api('POST', '/call/start', { Phone: phone });
+    current = { callId, direction: 'outbound', state: 'initiating' };
+    log('chamada iniciada', { callId, peer }); refreshButtons();
+    await openCall(callId); // liga a bridge já; o áudio flui quando o outro lado atender
+  } catch (e) { log('erro ao ligar: ' + e.message); setStatus('erro: ' + e.message); current = null; closeAudio(); refreshButtons(); }
+};
+
+els.btnAccept.onclick = async () => {
+  if (!current) return;
+  try {
+    await openCall(current.callId);           // bridge primeiro, para não perder o começo do áudio
+    await api('POST', `/call/${current.callId}/accept`);
+    setStatus('atendida — conectando…');
+  } catch (e) { log('erro ao atender: ' + e.message); setStatus('erro: ' + e.message); }
+  refreshButtons();
+};
+
+els.btnReject.onclick = async () => {
+  if (!current) return;
+  try { await api('POST', `/call/${current.callId}/reject`); } catch (e) { log('erro ao recusar: ' + e.message); }
+  setStatus('recusada'); current = null; closeAudio(); refreshButtons();
+};
+
+els.btnHangup.onclick = async () => {
+  if (!current) return;
+  try { await api('POST', `/call/${current.callId}/hangup`); } catch (e) { log('erro ao desligar: ' + e.message); }
+  setStatus('desligada'); current = null; closeAudio(); refreshButtons();
+};
+
+refreshButtons();
+</script>
+</body>
+</html>

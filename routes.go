@@ -167,5 +167,16 @@ func (s *server) routes() {
 
 	s.router.Handle("/newsletter/list", c.Then(s.ListNewsletter())).Methods("GET")
 
+	// Chamadas de voz (núcleo portado do WaCalls, ver voip/README.md).
+	// Mesmo middleware de auth por token das rotas /chat/*; o SSE aceita ?token=.
+	s.router.Handle("/call/start", c.Then(s.CallStart())).Methods("POST")        // {"Phone"} → {"callId"}
+	s.router.Handle("/call/active", c.Then(s.CallActive())).Methods("GET")       // chamadas vivas da sessão
+	s.router.Handle("/call/events", c.Then(s.CallEvents())).Methods("GET")       // SSE (CallRinging/CallState/CallActive/CallEnded)
+	s.router.Handle("/call/{id}/webrtc", c.Then(s.CallWebRTC())).Methods("POST") // {"sdp_offer"} → {"sdp_answer"}
+	s.router.Handle("/call/{id}/accept", c.Then(s.CallAccept())).Methods("POST") // atende
+	s.router.Handle("/call/{id}/reject", c.Then(s.CallReject())).Methods("POST") // recusa
+	s.router.Handle("/call/{id}/hangup", c.Then(s.CallHangup())).Methods("POST") // desliga/cancela
+	s.router.Handle("/call-test", s.CallTestPage()).Methods("GET")               // página de teste (sem auth)
+
 	s.router.PathPrefix("/").Handler(http.FileServer(http.Dir(exPath + "/static/")))
 }

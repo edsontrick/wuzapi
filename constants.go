@@ -51,6 +51,13 @@ var supportedEventTypes = []string{
 	"CallTerminate",
 	"CallOfferNotice",
 	"CallRelayLatency",
+	"CallTransport",
+	"CallReject",
+	// Chamadas de voz (núcleo VoIP): emitidos por calls.go
+	"CallRinging",
+	"CallState",
+	"CallActive",
+	"CallEnded",
 
 	// Presence and Activity
 	"Presence",

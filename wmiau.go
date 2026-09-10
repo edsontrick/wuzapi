@@ -474,6 +474,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	// Store the MyClient in clientManager
 	clientManager.SetMyClient(userID, &mycli)
 
+	// Sessão de chamadas de voz (um CallManager por chamada, ver calls.go).
+	// Os eventos *events.Call* chegam pelo myEventHandler e são roteados pra cá.
+	newCallSession(&mycli)
+
 	httpClient := resty.New()
 	httpClient.SetRedirectPolicy(resty.FlexibleRedirectPolicy(15))
 	if *waDebug == "DEBUG" {
@@ -590,6 +594,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 						}
 					}
 					log.Warn().Msg("QR timeout killing channel")
+					deleteCallSession(userID)
 					clientManager.DeleteWhatsmeowClient(userID)
 					clientManager.DeleteMyClient(userID)
 					clientManager.DeleteHTTPClient(userID)
@@ -654,6 +659,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 				Int("attempts", maxConnectionRetries).
 				Msg("Failed to connect to WhatsApp after all retry attempts")
 
+			deleteCallSession(userID)
 			clientManager.DeleteWhatsmeowClient(userID)
 			clientManager.DeleteMyClient(userID)
 			clientManager.DeleteHTTPClient(userID)
@@ -683,6 +689,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	// the goroutine with zero CPU and no per-second mutex access.
 	<-kill
 	log.Info().Str("userid", userID).Msg("Received kill signal")
+	deleteCallSession(userID) // desliga chamadas em curso antes de derrubar o client
 	client.Disconnect()
 	clientManager.DeleteWhatsmeowClient(userID)
 	clientManager.DeleteMyClient(userID)
@@ -1471,14 +1478,27 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "CallOffer"
 		dowebhook = 1
 		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call offer")
+		mycli.routeCallEvent(rawEvt)
 	case *events.CallAccept:
 		postmap["type"] = "CallAccept"
 		dowebhook = 1
 		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call accept")
+		mycli.routeCallEvent(rawEvt)
 	case *events.CallTerminate:
 		postmap["type"] = "CallTerminate"
 		dowebhook = 1
 		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call terminate")
+		mycli.routeCallEvent(rawEvt)
+	case *events.CallTransport:
+		// Nó <transport> da chamada: só interessa ao núcleo VoIP (relays/ICE).
+		postmap["type"] = "CallTransport"
+		dowebhook = 1
+		mycli.routeCallEvent(rawEvt)
+	case *events.CallReject:
+		postmap["type"] = "CallReject"
+		dowebhook = 1
+		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call reject")
+		mycli.routeCallEvent(rawEvt)
 	case *events.CallOfferNotice:
 		postmap["type"] = "CallOfferNotice"
 		dowebhook = 1
@@ -1593,5 +1613,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 	if dowebhook == 1 {
 		sendEventWithWebHook(mycli, postmap, path)
+	}
+}
+
+// routeCallEvent entrega um evento de chamada do whatsmeow à sessão VoIP do
+// usuário (calls.go), que o encaminha ao CallManager da chamada certa.
+func (mycli *MyClient) routeCallEvent(rawEvt interface{}) {
+	if cs := getCallSession(mycli.userID); cs != nil {
+		cs.handleEvent(rawEvt)
 	}
 }
